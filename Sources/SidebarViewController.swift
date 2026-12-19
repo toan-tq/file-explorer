@@ -24,8 +24,20 @@ class SidebarItem {
 
 // MARK: - Sidebar View Controller
 
+/// An outline view that doesn't override `mouseDown` gets AppKit's gesture-recognizer path,
+/// whose pan and click recognizers hold the mouse-down back until mouse-up: a sidebar item
+/// didn't highlight until the button came up (0 of 6 measured on press). Overriding at all
+/// puts it back on the classic tracking path, which highlights on press. Nothing else is
+/// needed here: the sidebar is no drag source, so there is no accidental drag to guard
+/// against as `KeyTableView` must.
+final class SidebarOutlineView: NSOutlineView {
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+    }
+}
+
 class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
-    let outlineView = NSOutlineView()
+    let outlineView = SidebarOutlineView()
     private let scrollView = NSScrollView()
     var sections: [SidebarSection] = []
     var onSelect: ((URL) -> Void)?

@@ -4,6 +4,35 @@ import ImageIO
 import AVFoundation
 import UniformTypeIdentifiers
 
+// MARK: - Press handling (shared by the table and the collection view)
+
+/// How far a press on an item may wander before it counts as a drag rather than a click.
+/// GTK's default; AppKit's own is ~5 pt, which a click made while the hand is still
+/// moving onto the item overshoots easily.
+private let dragThreshold: CGFloat = 8
+
+/// Holds a press until it is clearly a click (mouse-up) or clearly a drag (past
+/// `dragThreshold`). Motion inside the threshold is dropped, and the event that decided
+/// it is put back, so AppKit's own tracking starts from that point.
+///
+/// - Returns: `true` if the press ended as a click.
+private func waitForClickOrDrag(in window: NSWindow, from start: NSPoint) -> Bool {
+    while let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+        let p = next.locationInWindow
+        let isClick = next.type == .leftMouseUp
+        if isClick || hypot(p.x - start.x, p.y - start.y) >= dragThreshold {
+            window.postEvent(next, atStart: true)
+            return isClick
+        }
+    }
+    return true
+}
+
+/// Shift/⌘ (extend/toggle), ⌃ (context menu) and ⌥ keep AppKit's handling.
+private func isPlainPress(_ event: NSEvent) -> Bool {
+    event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty
+}
+
 // MARK: - Key-handling subclasses
 
 class KeyTableView: NSTableView {
@@ -12,11 +41,6 @@ class KeyTableView: NSTableView {
         if onKey?(event.keyCode, event.modifierFlags) == true { return }
         super.keyDown(with: event)
     }
-
-    /// How far a press on a row may wander before it counts as a drag rather than a click.
-    /// GTK's default; AppKit's own is ~5 pt, which a click made while the hand is still
-    /// moving onto the row overshoots easily.
-    static let dragThreshold: CGFloat = 8
 
     /// Clicking from row to row felt laggy and sometimes did nothing. Measured with real
     /// window-server events, two separate causes:
@@ -31,19 +55,15 @@ class KeyTableView: NSTableView {
     ///    double-click never fired. Then the drag's slide-back animation held the main
     ///    thread for ~0.75 s, swallowing the clicks that came next.
     ///
-    /// So a plain press on a row selects it at once, as in Finder, and is held here until
-    /// it is clearly a click (mouse-up) or clearly a drag (past `dragThreshold`). Only then
-    /// does AppKit see it: wobble inside the threshold is dropped, and the event that
-    /// decided it is put back so AppKit's own tracking starts from that point.
-    /// `canDragRows(with:at:)` can't do this job: it is asked once, at mouse-down, and a
-    /// refusal there disables dragging for the whole gesture.
+    /// So a plain press on a row selects it at once, as in Finder, and only reaches AppKit
+    /// once `waitForClickOrDrag` has decided what it is. `canDragRows(with:at:)` can't do
+    /// this job: it is asked once, at mouse-down, and a refusal there disables dragging
+    /// for the whole gesture.
     override func mouseDown(with event: NSEvent) {
         let start = event.locationInWindow
         let row = self.row(at: convert(start, from: nil))
-        // Shift/⌘ (extend/toggle), ⌃ (context menu) and ⌥ keep AppKit's handling, as do
-        // presses on blank space below the last row.
-        let mods = event.modifierFlags.intersection([.shift, .command, .control, .option])
-        guard row >= 0, mods.isEmpty, let window else {
+        // Presses on blank space below the last row keep AppKit's handling too.
+        guard row >= 0, isPlainPress(event), let window else {
             super.mouseDown(with: event)
             return
         }
@@ -53,14 +73,7 @@ class KeyTableView: NSTableView {
         if !selectedRowIndexes.contains(row) {
             selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
-        while let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
-            let p = next.locationInWindow
-            if next.type == .leftMouseUp
-                || hypot(p.x - start.x, p.y - start.y) >= Self.dragThreshold {
-                window.postEvent(next, atStart: true)
-                break
-            }
-        }
+        _ = waitForClickOrDrag(in: window, from: start)
         super.mouseDown(with: event)
     }
 }
@@ -70,6 +83,40 @@ class KeyCollectionView: NSCollectionView {
     override func keyDown(with event: NSEvent) {
         if onKey?(event.keyCode, event.modifierFlags) == true { return }
         super.keyDown(with: event)
+    }
+
+    /// The item under a double-click. Comes from the event's click count, as with
+    /// NSTableView's `doubleAction`, so the system's double-click tolerances apply.
+    var onDoubleClick: ((IndexPath) -> Void)?
+
+    /// Icons and List had the Details view's problems, and one more. A collection view
+    /// that doesn't override this method carries six gesture recognizers of its own, all
+    /// delaying the mouse-down, so nothing highlighted until mouse-up; 5 pt of wobble
+    /// started a file drag every time (6 of 6), with the same ~0.75 s slide-back stall.
+    /// Double-click was an NSClickGestureRecognizer (`allowableMovement` 5 pt) sharing
+    /// the press with those six, and a first click that drifted 3 pt never opened
+    /// anything (0 of 3). Overriding here removes the six; the press is then handled
+    /// exactly as in `KeyTableView.mouseDown`.
+    override func mouseDown(with event: NSEvent) {
+        let start = event.locationInWindow
+        // Presses on blank space keep AppKit's handling: deselect, rubber-band selection.
+        guard let indexPath = indexPathForItem(at: convert(start, from: nil)),
+              isPlainPress(event), let window else {
+            super.mouseDown(with: event)
+            return
+        }
+        if !selectionIndexPaths.contains(indexPath) {
+            // Assigning `selectionIndexPaths` never invokes the delegate, and the status
+            // bar learns about selection changes there.
+            let previous = selectionIndexPaths
+            selectionIndexPaths = [indexPath]
+            if !previous.isEmpty { delegate?.collectionView?(self, didDeselectItemsAt: previous) }
+            delegate?.collectionView?(self, didSelectItemsAt: [indexPath])
+        }
+        let isClick = waitForClickOrDrag(in: window, from: start)
+        super.mouseDown(with: event)
+        // A second press that turned into a drag is a drag, not an open.
+        if isClick, event.clickCount == 2 { onDoubleClick?(indexPath) }
     }
 }
 
@@ -280,11 +327,11 @@ class FileTableViewController: NSViewController,
             self?.handleKey(keyCode, mods) ?? false
         }
 
-        // Double-click gesture for collection view
-        let dblClick = NSClickGestureRecognizer(target: self, action: #selector(collectionDoubleClicked(_:)))
-        dblClick.numberOfClicksRequired = 2
-        dblClick.delaysPrimaryMouseButtonEvents = false
-        collectionView.addGestureRecognizer(dblClick)
+        // Double-click: see KeyCollectionView.mouseDown for why not a gesture recognizer.
+        collectionView.onDoubleClick = { [weak self] indexPath in
+            guard let self, indexPath.item < self.entries.count else { return }
+            self.openItem(self.entries[indexPath.item])
+        }
 
         // Context menu
         let cvMenu = NSMenu()
@@ -799,14 +846,6 @@ class FileTableViewController: NSViewController,
 
     func collectionView(_ cv: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
         onSelectionChanged?()
-    }
-
-    @objc func collectionDoubleClicked(_ sender: NSClickGestureRecognizer) {
-        let loc = sender.location(in: collectionView)
-        if let indexPath = collectionView.indexPathForItem(at: loc),
-           indexPath.item < entries.count {
-            openItem(entries[indexPath.item])
-        }
     }
 
     // MARK: - Clipboard state
