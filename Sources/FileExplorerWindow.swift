@@ -667,7 +667,7 @@ class MainViewController: NSViewController, NSTextFieldDelegate {
                 if isDir.boolValue {
                     onNavigate?(url)
                 } else {
-                    NSWorkspace.shared.open(url)
+                    NSWorkspace.shared.openWithoutWaiting(url)
                 }
             } else {
                 NSSound.beep()
