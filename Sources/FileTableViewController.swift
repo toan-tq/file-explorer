@@ -12,6 +12,57 @@ class KeyTableView: NSTableView {
         if onKey?(event.keyCode, event.modifierFlags) == true { return }
         super.keyDown(with: event)
     }
+
+    /// How far a press on a row may wander before it counts as a drag rather than a click.
+    /// GTK's default; AppKit's own is ~5 pt, which a click made while the hand is still
+    /// moving onto the row overshoots easily.
+    static let dragThreshold: CGFloat = 8
+
+    /// Clicking from row to row felt laggy and sometimes did nothing. Measured with real
+    /// window-server events, two separate causes:
+    ///
+    /// 1. A table that doesn't override this method gets AppKit's gesture-recognizer
+    ///    path: a pan and two click recognizers, all with `delaysPrimaryMouseButtonEvents`,
+    ///    hold the mouse-down back until mouse-up. Nothing highlighted while the button was
+    ///    down, so every click lagged by however long it was held. Overriding at all puts
+    ///    the table back on the classic tracking path, which highlights on press.
+    /// 2. Being a drag source, the table starts a file drag after ~5 pt of motion, on
+    ///    either path. 5 pt of wobble lost 12 of 12 clicks: no selection, and a
+    ///    double-click never fired. Then the drag's slide-back animation held the main
+    ///    thread for ~0.75 s, swallowing the clicks that came next.
+    ///
+    /// So a plain press on a row selects it at once, as in Finder, and is held here until
+    /// it is clearly a click (mouse-up) or clearly a drag (past `dragThreshold`). Only then
+    /// does AppKit see it: wobble inside the threshold is dropped, and the event that
+    /// decided it is put back so AppKit's own tracking starts from that point.
+    /// `canDragRows(with:at:)` can't do this job: it is asked once, at mouse-down, and a
+    /// refusal there disables dragging for the whole gesture.
+    override func mouseDown(with event: NSEvent) {
+        let start = event.locationInWindow
+        let row = self.row(at: convert(start, from: nil))
+        // Shift/⌘ (extend/toggle), ⌃ (context menu) and ⌥ keep AppKit's handling, as do
+        // presses on blank space below the last row.
+        let mods = event.modifierFlags.intersection([.shift, .command, .control, .option])
+        guard row >= 0, mods.isEmpty, let window else {
+            super.mouseDown(with: event)
+            return
+        }
+        // Pressing a row that is already part of a multiple selection must leave the
+        // selection alone: it may be the start of dragging all of them. AppKit narrows it
+        // to this row on mouse-up if the press turns out to be a click.
+        if !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        while let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+            let p = next.locationInWindow
+            if next.type == .leftMouseUp
+                || hypot(p.x - start.x, p.y - start.y) >= Self.dragThreshold {
+                window.postEvent(next, atStart: true)
+                break
+            }
+        }
+        super.mouseDown(with: event)
+    }
 }
 
 class KeyCollectionView: NSCollectionView {
