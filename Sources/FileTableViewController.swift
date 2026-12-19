@@ -167,6 +167,9 @@ class FileTableViewController: NSViewController,
     let collectionScroll = NSScrollView()
 
     private var allEntries: [FileItem] = []  // hidden-filtered; before search + sort
+    // allEntries in column order. Kept apart because allEntries, in the order it was read,
+    // is what reloadInPlace compares the next read against.
+    private var sortedEntries: [FileItem] = []
     var entries: [FileItem] = []             // filtered + sorted for display
     var showHidden = false
     var searchText = ""
@@ -408,6 +411,7 @@ class FileTableViewController: NSViewController,
         // Clear entries and detach data sources so pending
         // QLThumbnailGenerator callbacks find nil weak refs
         allEntries = []
+        sortedEntries = []
         entries = []
         tableView.dataSource = nil
         tableView.delegate = nil
@@ -464,7 +468,10 @@ class FileTableViewController: NSViewController,
             self.allEntries = items
             // Keep the sizes we already computed; only forget folders that are gone.
             self.pruneFolderSizeCache(keeping: items)
-            self.applyFilterAndSort(selecting: self.selectedURLs)
+            // The user didn't ask for this reload, so it mustn't move the view: revealing the
+            // selection here dragged a list scrolled away from it back to it every time a
+            // download landed.
+            self.applyFilterAndSort(selecting: self.selectedURLs, reveal: false)
         }
     }
 
@@ -528,24 +535,31 @@ class FileTableViewController: NSViewController,
     func filterBySearch(_ text: String) {
         let urlsToSelect = selectedURLs
         searchText = text
-        applyFilterAndSort(selecting: urlsToSelect)
+        applyFilterAndSort(selecting: urlsToSelect, resort: false)
     }
 
-    private func applyFilterAndSort(selecting selectedURLs: Set<URL>? = nil) {
+    /// - Parameter resort: re-sort `allEntries` into `sortedEntries`. Only new data, a new
+    ///   sort column or new folder sizes under the Size sort change the order. A search
+    ///   only filters, and filtering keeps order, so typing needn't sort — and every
+    ///   keystroke used to, measured at two thirds of a keystroke's cost across 20.000
+    ///   entries.
+    /// - Parameter reveal: scroll the selection into view.
+    private func applyFilterAndSort(selecting selectedURLs: Set<URL>? = nil,
+                                    resort: Bool = true, reveal: Bool = true) {
+        if resort { sortedEntries = sortedByColumn(allEntries) }
         if searchText.isEmpty {
-            entries = allEntries
+            entries = sortedEntries
         } else {
-            entries = allEntries.filter {
+            entries = sortedEntries.filter {
                 $0.name.localizedCaseInsensitiveContains(searchText)
             }
         }
-        sortEntries()
         if viewMode == 0 {
             tableView.reloadData()
         } else {
             collectionView.reloadData()
         }
-        restoreSelection(selectedURLs)
+        restoreSelection(selectedURLs, reveal: reveal)
         onSelectionChanged?()
     }
 
@@ -553,7 +567,7 @@ class FileTableViewController: NSViewController,
         Set(selectedItems.map(\.url))
     }
 
-    private func restoreSelection(_ urls: Set<URL>?) {
+    private func restoreSelection(_ urls: Set<URL>?, reveal: Bool = true) {
         guard let urls, !urls.isEmpty else {
             if viewMode == 0 {
                 tableView.deselectAll(nil)
@@ -563,39 +577,66 @@ class FileTableViewController: NSViewController,
             return
         }
 
-        // Match on paths, not URLs: callers build targets with appendingPathComponent
-        // before the item exists, so a new directory's URL lacks the trailing slash
-        // that contentsOfDirectory puts on the one we list back.
-        let targets = Set(urls.map(\.standardizedFileURL.path))
+        let names = namesInListedDirectory(urls)
 
         if viewMode == 0 {
             let indexes = IndexSet(entries.enumerated().compactMap { index, item in
-                targets.contains(item.url.standardizedFileURL.path) ? index : nil
+                names.contains(item.name) ? index : nil
             })
             tableView.selectRowIndexes(indexes, byExtendingSelection: false)
-            if let first = indexes.first { tableView.scrollRowToVisible(first) }
+            if reveal, let first = indexes.first { tableView.scrollRowToVisible(first) }
         } else {
             let indexPaths = Set(entries.enumerated().compactMap { index, item in
-                targets.contains(item.url.standardizedFileURL.path)
-                    ? IndexPath(item: index, section: 0) : nil
+                names.contains(item.name) ? IndexPath(item: index, section: 0) : nil
             })
             collectionView.selectionIndexPaths = indexPaths
-            if let first = indexPaths.min() {
+            if reveal, let first = indexPaths.min() {
                 collectionView.scrollToItems(at: [first], scrollPosition: .nearestHorizontalEdge)
             }
         }
+    }
+
+    /// The names of those of `urls` that sit in the directory `entries` lists.
+    ///
+    /// Matching used to compare `standardizedFileURL` paths of every target against those
+    /// of every entry, because callers build targets with appendingPathComponent before the
+    /// item exists, and a new directory's URL then lacks the trailing slash that
+    /// contentsOfDirectory puts on the one listed back. But standardizing a file URL stats
+    /// the file: across 20.000 entries that was 20.000 syscalls on the main thread, and
+    /// 71% of the time a sort took, repeated on every reload and every FSEvent. All
+    /// entries share one parent, so only the targets' parents need standardizing, each
+    /// distinct one once (a single one, in practice), and names do the rest: they are
+    /// unique within a directory.
+    private func namesInListedDirectory(_ urls: Set<URL>) -> Set<String> {
+        guard let listed = entries.first?.url.deletingLastPathComponent()
+            .standardizedFileURL.path else { return [] }
+        var isListedParent: [String: Bool] = [:]
+        var names = Set<String>()
+        for url in urls {
+            let parent = url.deletingLastPathComponent()
+            let matches = isListedParent[parent.path] ?? {
+                let m = parent.standardizedFileURL.path == listed
+                isListedParent[parent.path] = m
+                return m
+            }()
+            if matches { names.insert(url.lastPathComponent) }
+        }
+        return names
     }
 
     /// Folders stay as a block above files under every sort, in both directions — the
     /// column only orders within each block. `FileItem.<` already does this for the
     /// initial listing, but clicking any header used to sort on the bare field and
     /// shuffle folders in among the files.
-    private func sortEntries() {
-        guard let descriptor = tableView.sortDescriptors.first else { return }
+    ///
+    /// - Returns: `items` in the order of the current sort column, or unchanged if none.
+    private func sortedByColumn(_ items: [FileItem]) -> [FileItem] {
+        guard let descriptor = tableView.sortDescriptors.first else { return items }
         let asc = descriptor.ascending
+        var sorted = items
 
         func sortGrouped(_ compare: (FileItem, FileItem) -> ComparisonResult) {
-            entries.sort { a, b in
+            sorted.sort { a, b in
                 if a.isDirectory != b.isDirectory { return a.isDirectory }
                 var r = compare(a, b)
                 // Kind ties every folder against every other ("Folder"), and Date/Size
@@ -629,6 +670,7 @@ class FileTableViewController: NSViewController,
             sortGrouped { $0.kind.localizedStandardCompare($1.kind) }
         default: break
         }
+        return sorted
     }
 
     private static func order<T: Comparable>(_ a: T, _ b: T) -> ComparisonResult {
@@ -1307,7 +1349,9 @@ class FileTableViewController: NSViewController,
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.sizeResortPending = false
-            self.applyFilterAndSort(selecting: self.selectedURLs)
+            // Sizes trickle in on their own schedule; like an FSEvent, not something to
+            // scroll the list for.
+            self.applyFilterAndSort(selecting: self.selectedURLs, reveal: false)
         }
     }
 
